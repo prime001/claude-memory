@@ -8,7 +8,7 @@ output: ./machine-state.md
 scan:
   - name: "Projects"
     path: /home/user/projects
-    depth: 1
+
     exclude:
       - node_modules
       - .git

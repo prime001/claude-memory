@@ -6,8 +6,8 @@ Scans common directories on the machine, shows the user what it found,
 lets them pick which folders to track, and generates a config.yaml.
 
 Usage:
-    python setup.py          # Interactive setup
-    python setup.py --reset  # Re-run setup from scratch
+    python configure.py          # Interactive setup
+    python configure.py --reset  # Re-run setup from scratch
 """
 
 import os
@@ -190,7 +190,6 @@ def generate_config(scans, output_path):
     for scan in scans:
         lines.append(f'  - name: "{scan["name"]}"')
         lines.append(f'    path: {scan["path"]}')
-        lines.append(f"    depth: 1")
         if scan.get("exclude"):
             lines.append("    exclude:")
             for ex in scan["exclude"]:
@@ -243,7 +242,11 @@ def _setup_mcp_server(output_path):
             import json as _json
             with open(settings_path) as f:
                 settings = _json.load(f)
-        except (ValueError, OSError):
+            if not isinstance(settings, dict):
+                print(color(f"  Warning: {settings_path} is not a JSON object, starting fresh.", YELLOW))
+                settings = {}
+        except (ValueError, OSError) as e:
+            print(color(f"  Warning: Could not parse {settings_path}: {e}", YELLOW))
             settings = {}
     else:
         settings = {}
@@ -360,7 +363,7 @@ def run_setup():
 
     # Check for existing config
     if os.path.exists(CONFIG_PATH):
-        if not "--reset" in sys.argv:
+        if "--reset" not in sys.argv:
             print(f"  Config already exists at {color(CONFIG_PATH, CYAN)}")
             if not prompt_yn("Overwrite and re-run setup?", default=False):
                 print("  Setup cancelled. Run with --reset to force.")
@@ -514,7 +517,7 @@ def run_setup():
 
     # Step 7: Claude Code integration
     print()
-    print(color("Step 6: Connect to Claude Code", BOLD))
+    print(color("Step 7: Connect to Claude Code", BOLD))
     print()
     print("  How do you want Claude to load your machine context?")
     print()

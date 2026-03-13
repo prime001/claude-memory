@@ -48,13 +48,17 @@ def _ensure_fresh_state():
     if needs_refresh and os.path.isfile(SCANNER_SCRIPT) and os.path.isfile(CONFIG_FILE):
         logger.info("Machine state is stale, refreshing...")
         try:
-            subprocess.run(
+            result = subprocess.run(
                 [sys.executable, SCANNER_SCRIPT],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=60,
                 cwd=SCRIPT_DIR,
             )
-        except Exception as e:
-            logger.warning("Failed to refresh machine state: %s", e)
+            if result.returncode != 0:
+                logger.warning("Scanner failed: %s", result.stderr.strip()[:200])
+        except subprocess.TimeoutExpired:
+            logger.warning("Scanner timed out after 60s")
+        except OSError as e:
+            logger.warning("Failed to run scanner: %s", e)
 
 
 def _read_state():
@@ -67,68 +71,104 @@ def _read_state():
 
     return (
         "machine-state.md not found. Run setup first:\n"
-        f"  cd {SCRIPT_DIR} && python3 setup.py"
+        f"  cd {SCRIPT_DIR} && python3 configure.py"
     )
 
+
+def _read_compact():
+    """Run scanner in compact mode and return table-only output."""
+    if not os.path.isfile(SCANNER_SCRIPT):
+        return _read_state()
+
+    try:
+        result = subprocess.run(
+            [sys.executable, SCANNER_SCRIPT, "--compact", "--output", "/dev/stdout"],
+            capture_output=True, text=True, timeout=60,
+            cwd=SCRIPT_DIR,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+    return _read_state()
+
+
+# ── MCP Server ─────────────────────────────────────────────────────────────
 
 try:
     from mcp.server.fastmcp import FastMCP
-
-    mcp = FastMCP(
-        "claude-memory",
-        instructions=(
-            "claude-memory provides machine context — what projects exist, "
-            "what's in cron, what Docker containers are running, and GAMEPLAN summaries. "
-            "Use get_machine_state when the user asks 'what do we have going on', "
-            "'what's on this machine', 'what's running', 'show me my projects', "
-            "'give me context', or at the start of a conversation when you need "
-            "to understand what's on this machine. "
-            "Use refresh_machine_state to force a fresh scan."
-        ),
-    )
-
-    @mcp.tool()
-    async def get_machine_state() -> str:
-        """Get full machine context: all projects, cron jobs, Docker containers, GAMEPLANs.
-
-        Returns a compact Markdown summary of everything on this machine.
-        Auto-refreshes if the state is older than 1 hour.
-
-        Use this when the user asks about their projects, what's running,
-        what needs attention, or when you need context about the machine.
-        """
-        return _read_state()
-
-    @mcp.tool()
-    async def refresh_machine_state() -> str:
-        """Force a fresh scan of the machine and return updated state.
-
-        Use this when the user says 'refresh', 'rescan', or when you suspect
-        the state might be outdated (e.g. after they made changes).
-        """
-        if not os.path.isfile(SCANNER_SCRIPT):
-            return json.dumps({"error": "scanner.py not found"})
-
-        try:
-            result = subprocess.run(
-                [sys.executable, SCANNER_SCRIPT],
-                capture_output=True, text=True, timeout=30,
-                cwd=SCRIPT_DIR,
-            )
-            if result.returncode != 0:
-                return json.dumps({"error": result.stderr.strip()})
-        except Exception as e:
-            return json.dumps({"error": str(e)})
-
-        return _read_state()
-
-    if __name__ == "__main__":
-        mcp.run(transport="stdio")
-
 except ImportError:
-    # mcp package not installed — print helpful message
     if __name__ == "__main__":
         print("Error: 'mcp' package not installed.", file=sys.stderr)
         print("Install it with: pip install mcp[cli]", file=sys.stderr)
         print("Or use the CLAUDE.md approach instead (no MCP needed).", file=sys.stderr)
         sys.exit(1)
+    raise
+
+mcp = FastMCP(
+    "claude-memory",
+    instructions=(
+        "claude-memory provides machine context -- what projects exist, "
+        "what's in cron, what Docker containers are running, and GAMEPLAN summaries. "
+        "Use get_machine_state when the user asks 'what do we have going on', "
+        "'what's on this machine', 'what's running', 'show me my projects', "
+        "'give me context', or at the start of a conversation when you need "
+        "to understand what's on this machine. "
+        "Use get_machine_state_compact for a shorter summary (table only, no GAMEPLAN details). "
+        "Use refresh_machine_state to force a fresh scan."
+    ),
+)
+
+
+@mcp.tool()
+async def get_machine_state() -> str:
+    """Get full machine context: all projects, cron jobs, Docker containers, GAMEPLANs.
+
+    Returns a compact Markdown summary of everything on this machine.
+    Auto-refreshes if the state is older than 1 hour.
+
+    Use this when the user asks about their projects, what's running,
+    what needs attention, or when you need context about the machine.
+    """
+    return _read_state()
+
+
+@mcp.tool()
+async def get_machine_state_compact() -> str:
+    """Get a shorter machine summary: project table only, no GAMEPLAN details.
+
+    Use this for quick lookups or when context window budget is tight.
+    Returns just the project tables and counts (cron/Docker).
+    """
+    return _read_compact()
+
+
+@mcp.tool()
+async def refresh_machine_state() -> str:
+    """Force a fresh scan of the machine and return updated state.
+
+    Use this when the user says 'refresh', 'rescan', or when you suspect
+    the state might be outdated (e.g. after they made changes).
+    """
+    if not os.path.isfile(SCANNER_SCRIPT):
+        return json.dumps({"error": "scanner.py not found"})
+
+    try:
+        result = subprocess.run(
+            [sys.executable, SCANNER_SCRIPT],
+            capture_output=True, text=True, timeout=60,
+            cwd=SCRIPT_DIR,
+        )
+        if result.returncode != 0:
+            return json.dumps({"error": result.stderr.strip()[:500]})
+    except subprocess.TimeoutExpired:
+        return json.dumps({"error": "Scanner timed out after 60s"})
+    except OSError as e:
+        return json.dumps({"error": str(e)})
+
+    return _read_state()
+
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")

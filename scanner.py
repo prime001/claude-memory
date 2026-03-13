@@ -14,8 +14,10 @@ Usage:
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -25,11 +27,32 @@ import yaml
 DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.yaml")
 DEFAULT_OUTPUT_PATH = os.path.join(os.path.dirname(__file__), "machine-state.md")
 
+# Patterns that look like secrets in cron commands
+_SECRET_PATTERNS = re.compile(
+    r'(API_KEY|TOKEN|SECRET|PASSWORD|BEARER|CREDENTIAL|AUTH)\s*[=:]\s*\S+',
+    re.IGNORECASE,
+)
+_SECRET_PREFIXES = re.compile(r'(sk-|ghp_|gho_|xoxb-|xoxp-|glpat-)\S+')
+
 
 def load_config(config_path):
     """Load scanner configuration from YAML."""
-    with open(config_path) as f:
-        return yaml.safe_load(f)
+    try:
+        with open(config_path) as f:
+            config = yaml.safe_load(f)
+    except FileNotFoundError:
+        print(f"Error: Config not found: {config_path}", file=sys.stderr)
+        print("Run 'python configure.py' to create one.", file=sys.stderr)
+        sys.exit(1)
+    except yaml.YAMLError as e:
+        print(f"Error: Invalid YAML in {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if not isinstance(config, dict):
+        print(f"Error: {config_path} must be a YAML mapping", file=sys.stderr)
+        sys.exit(1)
+
+    return config
 
 
 def detect_project_type(project_path):
@@ -37,7 +60,7 @@ def detect_project_type(project_path):
     p = Path(project_path)
     indicators = {
         "go": ["go.mod", "go.work", "go.sum"],
-        "python": ["requirements.txt", "pyproject.toml", "setup.py", "Pipfile"],
+        "python": ["requirements.txt", "pyproject.toml", "Pipfile"],
         "node": ["package.json"],
         "rust": ["Cargo.toml"],
         "docker": ["Dockerfile", "docker-compose.yml", "docker-compose.yaml"],
@@ -47,11 +70,19 @@ def detect_project_type(project_path):
     detected = []
     for lang, files in indicators.items():
         for f in files:
-            if (p / f).exists():
-                detected.append(lang)
-                break
+            try:
+                if (p / f).exists():
+                    detected.append(lang)
+                    break
+            except PermissionError:
+                continue
 
     return detected or ["unknown"]
+
+
+def _strip_git_credentials(url):
+    """Remove embedded credentials from a git remote URL."""
+    return re.sub(r'://[^@]+@', '://', url)
 
 
 def get_git_info(project_path):
@@ -63,14 +94,14 @@ def get_git_info(project_path):
     info = {}
     try:
         result = subprocess.run(
-            ["git", "-C", project_path, "log", "-1", "--format=%H|%s|%ar"],
+            ["git", "-C", project_path, "log", "-1", "--format=%s\t%ar"],
             capture_output=True, text=True, timeout=5
         )
         if result.returncode == 0 and result.stdout.strip():
-            parts = result.stdout.strip().split("|", 2)
-            if len(parts) == 3:
-                info["last_commit"] = parts[1]
-                info["last_commit_ago"] = parts[2]
+            parts = result.stdout.strip().split("\t", 1)
+            if len(parts) == 2:
+                info["last_commit"] = parts[0]
+                info["last_commit_ago"] = parts[1]
     except (subprocess.TimeoutExpired, FileNotFoundError):
         pass
 
@@ -80,7 +111,7 @@ def get_git_info(project_path):
             capture_output=True, text=True, timeout=5
         )
         if result.returncode == 0:
-            info["remote"] = result.stdout.strip()
+            info["remote"] = _strip_git_credentials(result.stdout.strip())
     except (subprocess.TimeoutExpired, FileNotFoundError):
         pass
 
@@ -110,7 +141,14 @@ def read_gameplan_summary(project_path, max_lines=15):
     return "\n".join(lines) if lines else None
 
 
-def scan_directory(scan_path, scan_config):
+def _redact_secrets(text):
+    """Redact patterns that look like secrets from cron/command output."""
+    text = _SECRET_PATTERNS.sub(r'\1=***', text)
+    text = _SECRET_PREFIXES.sub('***', text)
+    return text
+
+
+def scan_directory(scan_path, scan_config, gameplan_max_lines=15):
     """Scan a directory and return project summaries."""
     p = Path(scan_path)
     if not p.is_dir():
@@ -118,10 +156,17 @@ def scan_directory(scan_path, scan_config):
 
     projects = []
     exclude = set(scan_config.get("exclude", []))
-    max_depth = scan_config.get("depth", 1)
 
-    for entry in sorted(p.iterdir()):
+    try:
+        entries = sorted(p.iterdir())
+    except PermissionError:
+        return []
+
+    for entry in entries:
+        # Skip non-dirs, dotfiles, symlinks, excluded
         if not entry.is_dir():
+            continue
+        if entry.is_symlink():
             continue
         if entry.name.startswith("."):
             continue
@@ -136,16 +181,10 @@ def scan_directory(scan_path, scan_config):
 
         # Check key files
         project["has_gameplan"] = (entry / "GAMEPLAN.md").exists()
-        project["has_env"] = (entry / ".env").exists()
         project["has_docker"] = (
             (entry / "Dockerfile").exists()
             or (entry / "docker-compose.yml").exists()
             or (entry / "docker-compose.yaml").exists()
-        )
-        project["has_venv"] = (
-            (entry / "venv").exists()
-            or (entry / "node_modules").exists()
-            or (entry / ".venv").exists()
         )
 
         # Git info
@@ -153,14 +192,9 @@ def scan_directory(scan_path, scan_config):
 
         # GAMEPLAN summary
         if project["has_gameplan"]:
-            project["gameplan_summary"] = read_gameplan_summary(str(entry))
-
-        # Count files (shallow)
-        try:
-            file_count = sum(1 for _ in entry.iterdir() if _.is_file())
-            project["file_count"] = file_count
-        except PermissionError:
-            project["file_count"] = 0
+            project["gameplan_summary"] = read_gameplan_summary(
+                str(entry), max_lines=gameplan_max_lines
+            )
 
         projects.append(project)
 
@@ -197,7 +231,7 @@ def get_docker_containers():
     """Get running Docker containers."""
     try:
         result = subprocess.run(
-            ["docker", "ps", "--format", "{{.Names}}\t{{.Status}}\t{{.Ports}}"],
+            ["docker", "ps", "--format", "{{.Names}}\t{{.Status}}"],
             capture_output=True, text=True, timeout=10
         )
         if result.returncode != 0:
@@ -213,31 +247,8 @@ def get_docker_containers():
         containers.append({
             "name": parts[0] if len(parts) > 0 else "",
             "status": parts[1] if len(parts) > 1 else "",
-            "ports": parts[2] if len(parts) > 2 else "",
         })
     return containers
-
-
-def get_listening_ports():
-    """Get listening TCP ports."""
-    try:
-        result = subprocess.run(
-            ["ss", "-tlnp"],
-            capture_output=True, text=True, timeout=5
-        )
-        if result.returncode != 0:
-            return []
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        return []
-
-    ports = []
-    for line in result.stdout.strip().split("\n")[1:]:  # Skip header
-        parts = line.split()
-        if len(parts) >= 4:
-            local = parts[3]
-            process = parts[-1] if "users:" in parts[-1] else ""
-            ports.append({"listen": local, "process": process})
-    return ports
 
 
 def match_crons_to_project(cron_jobs, project_path):
@@ -247,7 +258,7 @@ def match_crons_to_project(cron_jobs, project_path):
     for job in cron_jobs:
         cmd = job["command"]
         if project_path in cmd or f"/{name}/" in cmd or f"/{name} " in cmd:
-            matches.append(f"{job['schedule']} — {cmd[:80]}")
+            matches.append(f"{job['schedule']} -- {_redact_secrets(cmd[:80])}")
     return matches
 
 
@@ -258,7 +269,7 @@ def generate_markdown(config, scan_results, cron_jobs, containers):
 
     lines = [
         f"# Machine State: {hostname}",
-        f"_Auto-generated by claude-memory scanner — {now}_",
+        f"_Auto-generated by claude-memory scanner -- {now}_",
         "",
         "Use this file to quickly understand what's running on this machine.",
         "For deeper context on any project, read its `GAMEPLAN.md`.",
@@ -305,7 +316,7 @@ def generate_markdown(config, scan_results, cron_jobs, containers):
             lines.append("")
             for proj in has_summaries:
                 lines.append(f"### {proj['name']}")
-                lines.append(f"📂 `{proj['path']}`")
+                lines.append(f"`{proj['path']}`")
                 lines.append("```")
                 lines.append(proj["gameplan_summary"])
                 lines.append("```")
@@ -331,8 +342,58 @@ def generate_markdown(config, scan_results, cron_jobs, containers):
         lines.append("")
         lines.append("```")
         for job in cron_jobs:
-            lines.append(f"{job['schedule']}  {job['command'][:100]}")
+            lines.append(f"{job['schedule']}  {_redact_secrets(job['command'][:100])}")
         lines.append("```")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def generate_compact(config, scan_results, cron_jobs, containers):
+    """Generate a compact table-only summary (no GAMEPLAN details).
+
+    Designed for repeated MCP tool calls where context budget matters.
+    """
+    hostname = os.uname().nodename
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    lines = [
+        f"# Machine State: {hostname} (compact)",
+        f"_Generated {now}_",
+        "",
+    ]
+
+    for scan_name, projects in scan_results.items():
+        if not projects:
+            continue
+
+        lines.append(f"## {scan_name}")
+        lines.append("")
+        lines.append("| Project | Type | GAMEPLAN | Docker | Cron | Git Activity |")
+        lines.append("|---------|------|---------|--------|------|-------------|")
+
+        for proj in projects:
+            types = ", ".join(proj["type"])
+            gp = "Y" if proj["has_gameplan"] else "-"
+            docker = "Y" if proj["has_docker"] else "-"
+
+            cron_matches = match_crons_to_project(cron_jobs, proj["path"])
+            cron_col = f"{len(cron_matches)} jobs" if cron_matches else "-"
+
+            git_col = "-"
+            if proj.get("git"):
+                git_col = proj["git"].get("last_commit_ago", "-")
+
+            lines.append(f"| **{proj['name']}** | {types} | {gp} | {docker} | {cron_col} | {git_col} |")
+
+        lines.append("")
+
+    if containers:
+        lines.append(f"_{len(containers)} Docker containers running._")
+        lines.append("")
+
+    if cron_jobs:
+        lines.append(f"_{len(cron_jobs)} cron jobs scheduled._")
         lines.append("")
 
     return "\n".join(lines)
@@ -343,18 +404,28 @@ def main():
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help="Config file path")
     parser.add_argument("--output", default=None, help="Output file path (overrides config)")
     parser.add_argument("--json", action="store_true", help="Output raw JSON instead of Markdown")
+    parser.add_argument("--compact", action="store_true", help="Table-only output (no GAMEPLAN details)")
     args = parser.parse_args()
 
     # Load config
     config = load_config(args.config)
 
     output_path = args.output or config.get("output", DEFAULT_OUTPUT_PATH)
+    gameplan_max_lines = config.get("gameplan_max_lines", 15)
+
+    # Validate scan entries
+    scans = config.get("scan") or []
+    if not scans:
+        print("Warning: No scan directories configured. Run 'python configure.py'.", file=sys.stderr)
 
     # Scan directories
     scan_results = {}
-    for scan in config.get("scan", []):
+    for scan in scans:
+        if "path" not in scan:
+            print(f"Warning: Scan entry missing 'path', skipping: {scan}", file=sys.stderr)
+            continue
         name = scan.get("name", scan["path"])
-        projects = scan_directory(scan["path"], scan)
+        projects = scan_directory(scan["path"], scan, gameplan_max_lines=gameplan_max_lines)
         scan_results[name] = projects
 
     # System info
@@ -369,12 +440,22 @@ def main():
             "cron_jobs": cron_jobs,
             "docker_containers": containers,
         }, indent=2, default=str)
+    elif args.compact:
+        output = generate_compact(config, scan_results, cron_jobs, containers)
     else:
         output = generate_markdown(config, scan_results, cron_jobs, containers)
 
-    # Write output
-    with open(output_path, "w") as f:
-        f.write(output)
+    # Atomic write: temp file + rename to prevent partial reads
+    output_dir = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(output_dir, exist_ok=True)
+    try:
+        fd, tmp_path = tempfile.mkstemp(dir=output_dir, suffix=".tmp")
+        with os.fdopen(fd, "w") as f:
+            f.write(output)
+        os.replace(tmp_path, output_path)
+    except OSError as e:
+        print(f"Error: Could not write to {output_path}: {e}", file=sys.stderr)
+        sys.exit(1)
 
     print(f"Machine state written to {output_path}")
     print(f"  Scanned: {sum(len(v) for v in scan_results.values())} projects")
