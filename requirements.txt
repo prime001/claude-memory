@@ -1,1 +1,4 @@
 pyyaml>=6.0
+
+# Optional: only needed if using MCP server integration
+# mcp[cli]>=1.0

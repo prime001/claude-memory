@@ -204,6 +204,150 @@ def generate_config(scans, output_path):
     return "\n".join(lines)
 
 
+# ── Claude Code integration helpers ────────────────────────────────────────
+
+def _setup_mcp_server(output_path):
+    """Guide the user through MCP server setup."""
+    print()
+    print(color("  Installing MCP dependency...", BOLD))
+
+    # Check if mcp is already installed
+    result = subprocess.run(
+        [sys.executable, "-c", "import mcp; print(mcp.__version__)"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        # Try pip install
+        print("  Running: pip install mcp[cli]")
+        pip_result = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "mcp[cli]"],
+            capture_output=True, text=True,
+        )
+        if pip_result.returncode != 0:
+            print(color("  pip install failed. You may need to install manually:", YELLOW))
+            print(f"    pip install mcp[cli]")
+            print()
+            print("  Then add this to your Claude Code MCP config:")
+            _print_mcp_config()
+            return
+        print(color("  mcp[cli] installed.", GREEN))
+    else:
+        print(f"  mcp already installed (v{result.stdout.strip()})")
+
+    # Try to auto-configure Claude Code
+    settings_path = os.path.expanduser("~/.claude/settings.json")
+    print()
+
+    if os.path.isfile(settings_path):
+        try:
+            import json as _json
+            with open(settings_path) as f:
+                settings = _json.load(f)
+        except (ValueError, OSError):
+            settings = {}
+    else:
+        settings = {}
+
+    if prompt_yn("Auto-add MCP server to Claude Code settings?"):
+        if "mcpServers" not in settings:
+            settings["mcpServers"] = {}
+
+        settings["mcpServers"]["memory"] = {
+            "command": sys.executable,
+            "args": [os.path.join(SCRIPT_DIR, "mcp_server.py")],
+        }
+
+        os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+        import json as _json
+        with open(settings_path, "w") as f:
+            _json.dump(settings, f, indent=2)
+            f.write("\n")
+
+        print(color(f"  Added 'memory' MCP server to {settings_path}", GREEN))
+        print()
+        print(color("  Setup complete!", GREEN))
+        print(f"  Restart Claude Code and ask: {color('\"what\\'s on this machine?\"', CYAN)}")
+        print()
+    else:
+        print()
+        print("  Add this to your Claude Code MCP config manually:")
+        _print_mcp_config()
+
+
+def _print_mcp_config():
+    """Print the MCP config snippet for manual setup."""
+    server_path = os.path.join(SCRIPT_DIR, "mcp_server.py")
+    print()
+    print(f"  {color('~/.claude/settings.json', CYAN)}:")
+    print(f'  {{')
+    print(f'    "mcpServers": {{')
+    print(f'      "memory": {{')
+    print(f'        "command": "python3",')
+    print(f'        "args": ["{server_path}"]')
+    print(f'      }}')
+    print(f'    }}')
+    print(f'  }}')
+    print()
+
+
+def _setup_claude_md(output_path):
+    """Guide the user through CLAUDE.md setup."""
+    print()
+
+    # Find or create CLAUDE.md
+    candidates = [
+        os.path.expanduser("~/CLAUDE.md"),
+        os.path.expanduser("~/.claude/CLAUDE.md"),
+        "/CLAUDE.md",
+    ]
+
+    # Check if any exist
+    existing = None
+    for c in candidates:
+        if os.path.isfile(c):
+            existing = c
+            break
+
+    if existing:
+        target = existing
+        print(f"  Found existing: {color(target, CYAN)}")
+    else:
+        target = candidates[0]
+        print(f"  Will create: {color(target, CYAN)}")
+
+    snippet = (
+        f"\n## Machine Context\n"
+        f"At the start of a conversation, read `{output_path}` "
+        f"for full machine context (projects, cron, Docker, GAMEPLANs).\n"
+    )
+
+    if prompt_yn(f"Add machine-state reference to {target}?"):
+        # Check if already there
+        if existing:
+            with open(existing) as f:
+                content = f.read()
+            if "machine-state" in content:
+                print(color("  Already referenced in CLAUDE.md, skipping.", YELLOW))
+                print()
+                print(color("  Setup complete!", GREEN))
+                return
+
+        with open(target, "a") as f:
+            f.write(snippet)
+
+        print(color(f"  Added to {target}", GREEN))
+    else:
+        print()
+        print("  Add this to any CLAUDE.md manually:")
+        print(f"  {color(snippet.strip(), DIM)}")
+
+    print()
+    print(color("  Setup complete!", GREEN))
+    print(f"  Claude will read {color(output_path, CYAN)} for context.")
+    print(f"  Rescan anytime: python3 scanner.py")
+    print()
+
+
 # ── Main setup flow ───────────────────────────────────────────────────────
 
 def run_setup():
@@ -360,20 +504,45 @@ def run_setup():
             [sys.executable, os.path.join(SCRIPT_DIR, "scanner.py")],
             cwd=SCRIPT_DIR,
         )
-        if result.returncode == 0:
-            print()
-            print(color("  Setup complete!", GREEN))
-            print(f"  Your machine state is at: {color(output_path, CYAN)}")
-            print()
-            print("  Next steps:")
-            print(f"    1. Add to CLAUDE.md:  Read {output_path}")
-            print(f"    2. Auto-refresh:      crontab -e")
-            print(f"       0 * * * * cd {SCRIPT_DIR} && python3 scanner.py")
-            print()
+        if result.returncode != 0:
+            print(color("  Scanner failed. Check config.yaml and try again.", YELLOW))
+            return
+    else:
+        print()
+        print(color("  Config saved. Run python3 scanner.py when ready.", GREEN))
+        return
+
+    # Step 7: Claude Code integration
+    print()
+    print(color("Step 6: Connect to Claude Code", BOLD))
+    print()
+    print("  How do you want Claude to load your machine context?")
+    print()
+    print(f"    {color('1', CYAN)} — MCP Server (recommended)")
+    print(f"        Claude auto-loads context when you ask about your machine.")
+    print(f"        Requires: pip install mcp[cli]")
+    print()
+    print(f"    {color('2', CYAN)} — CLAUDE.md (zero dependencies)")
+    print(f"        Adds a line to your project config so Claude reads the file.")
+    print()
+    print(f"    {color('3', CYAN)} — Skip (I'll set it up myself)")
+    print()
+
+    while True:
+        choice = input("  Choose [1/2/3]: ").strip()
+        if choice in ("1", "2", "3"):
+            break
+        print("  Enter 1, 2, or 3.")
+
+    if choice == "1":
+        _setup_mcp_server(output_path)
+    elif choice == "2":
+        _setup_claude_md(output_path)
     else:
         print()
         print(color("  Setup complete!", GREEN))
-        print(f"  Run {color('python3 scanner.py', CYAN)} when you're ready.")
+        print(f"  Machine state: {color(output_path, CYAN)}")
+        print(f"  Rescan anytime: python3 scanner.py")
         print()
 
 
