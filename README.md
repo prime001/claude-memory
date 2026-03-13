@@ -24,15 +24,19 @@ cd claude-memory
 # Install
 pip install -r requirements.txt
 
-# Configure (edit scan paths for your machine)
-cp config.yaml config.yaml  # edit scan paths
-vim config.yaml
+# Run the setup wizard — it finds your projects automatically
+python setup.py
 
-# Run
-python scanner.py
-
-# Output: machine-state.md (add to your Claude Code context)
+# That's it. machine-state.md is ready.
 ```
+
+The setup wizard:
+1. Scans common directories (`/opt`, `/home`, `/var/www`, `~/projects`, etc.)
+2. Shows you what it found and lets you pick which to track
+3. Lets you add custom directories
+4. Generates `config.yaml` and runs the first scan
+
+To re-run setup later: `python setup.py --reset`
 
 ## Configuration
 
