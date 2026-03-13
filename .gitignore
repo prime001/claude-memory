@@ -1,0 +1,11 @@
+# Generated output (machine-specific, not committed)
+machine-state.md
+
+# User config (contains local paths)
+config.yaml
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/

@@ -1,0 +1,23 @@
+# claude-memory scanner configuration
+# Copy this to config.yaml and customize for your machine.
+
+# Where to write the machine state summary
+output: ./machine-state.md
+
+# Directories to scan for projects
+scan:
+  - name: "Projects"
+    path: /home/user/projects
+    depth: 1
+    exclude:
+      - node_modules
+      - .git
+      - __pycache__
+
+  # Add more directories as needed:
+  # - name: "Web Sites"
+  #   path: /var/www
+  #   depth: 1
+
+# GAMEPLAN summary: max lines to include per project (keeps context small)
+gameplan_max_lines: 15
