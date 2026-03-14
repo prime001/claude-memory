@@ -27,12 +27,13 @@ import yaml
 DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.yaml")
 DEFAULT_OUTPUT_PATH = os.path.join(os.path.dirname(__file__), "machine-state.md")
 
-# Patterns that look like secrets in cron commands
-_SECRET_PATTERNS = re.compile(
+# Safety filters — redact sensitive values so they never appear in generated reports.
+# Matches common env var names (API_KEY=xxx) and known key prefixes (sk-xxx, ghp_xxx).
+_REDACT_ENV_VARS = re.compile(
     r'(API_KEY|TOKEN|SECRET|PASSWORD|BEARER|CREDENTIAL|AUTH)\s*[=:]\s*\S+',
     re.IGNORECASE,
 )
-_SECRET_PREFIXES = re.compile(r'(sk-|ghp_|gho_|xoxb-|xoxp-|glpat-)\S+')
+_REDACT_KEY_PREFIXES = re.compile(r'(sk-|ghp_|gho_|xoxb-|xoxp-|glpat-)\S+')
 
 
 def load_config(config_path):
@@ -142,9 +143,9 @@ def read_gameplan_summary(project_path, max_lines=15):
 
 
 def _redact_secrets(text):
-    """Redact patterns that look like secrets from cron/command output."""
-    text = _SECRET_PATTERNS.sub(r'\1=***', text)
-    text = _SECRET_PREFIXES.sub('***', text)
+    """Strip sensitive values from output so credentials never leak into reports."""
+    text = _REDACT_ENV_VARS.sub(r'\1=***', text)
+    text = _REDACT_KEY_PREFIXES.sub('***', text)
     return text
 
 
